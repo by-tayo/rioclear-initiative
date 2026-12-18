@@ -23,6 +23,10 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Download river data
         run: python water_quality.py --refresh
+      - name: Download rainfall for each sampling site
+        run: python fetch_rainfall.py --refresh
+      - name: Download Census poverty and income
+        run: python fetch_census.py
       - name: Download drinking-water data
         run: python setup_data.py
       - name: Open pull request if data changed

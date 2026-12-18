@@ -14,6 +14,8 @@ Data on drinking-water compliance and river water quality is split across separa
 - **Sampling-site dots** for E. coli, nitrate, and total dissolved solids, colored by safety level (grey = fewer than 5 samples, too few to judge)
 - **Key findings** computed live from the data
 - **Where to act first:** a transparent 0-100 priority score for each county, with adjustable weights
+- **Rain and E. coli:** each site is labeled storm-driven (high only after rain), chronic (high in dry weather too) or clean, with wet vs dry geometric means and a wet/dry-colored history chart
+- **Community context:** county poverty rate and median household income (Census ACS) next to the ranking
 - **Violation detail:** what the drinking-water violations are for (germs, lead and copper, disinfection byproducts, nitrate, metals, chemicals, paperwork), past 3 years or current, by system
 - **River site detail:** pick a site to see its full history, a rising / falling / no-clear-trend flag, and a CSV download
 - **English / Spanish** toggle for the whole dashboard
@@ -43,7 +45,8 @@ High river bacteria levels do not mean tap water is unsafe. This is a screening 
 1. `setup_data.py` downloads EPA ECHO data and keeps the 509 systems in the 13 border counties.
 2. `water_quality.py` queries both Water Quality Portal services (older + WQX3.0), fixes unit issues, removes 1,115 duplicate rows, and places each site in its county with a point-in-polygon test.
 3. `rioclear_core.py` holds the cleaning, trend, scoring and translation logic (tested in `tests/`).
-4. `app.py` is a Streamlit dashboard that reads the cleaned files and draws the map, findings, ranking and site detail.
+4. `fetch_rainfall.py` (Open-Meteo archive, free, no key) adds the rain in the 3 days up to each E. coli sample, and `fetch_census.py` (Census ACS 5-year) adds county poverty and income. Both are optional: the dashboard works without them and shows a hint.
+5. `app.py` is a Streamlit dashboard that reads the cleaned files and draws the map, findings, ranking and site detail.
 
 **Priority score (0-100):** the weighted average of up to five shares, each between 0% and 100%: systems with a health-based flag, serious violators, and river sites above the E. coli (126 per 100 mL), nitrate (10 mg/L as N) and salinity (500 mg/L) yardsticks. The score is absolute, so a county scores 0 only if nothing is flagged, whatever the other counties look like. Only river sites with 5+ samples count, counties with no monitoring for a signal are scored on the signals they have, and the table shows how many signals that was. Weights and "share of systems vs share of people served" can be changed in the sidebar.
 
@@ -59,6 +62,8 @@ source .venv/Scripts/activate
 pip install -r requirements.txt
 python setup_data.py            
 python water_quality.py         
+python fetch_rainfall.py        # optional: rain before each sample
+python fetch_census.py          # optional: county poverty and income
 streamlit run app.py
 ```
 
@@ -72,7 +77,8 @@ Run the tests with `pip install -r requirements-dev.txt` and then `pytest -q`.
 
 - River data covers 68 sites and 1,056 results since 2021, many sites with only a handful of samples; trends are only shown where there is enough history.
 - Nitrate has only 6 sites and no data after 2023; its yardstick is the drinking-water limit, applied to river water for screening.
-- Not included yet: rainfall, income / colonias overlays, and the Mexican side of the river.
+- Rain is a 3-day total from a gridded weather model at each site's coordinates, not a rain gauge reading; the 5 mm wet-weather cutoff is a screening choice (`WET_MM` in `rioclear_core.py`).
+- Not included yet: a colonias layer and the Mexican side of the river.
 
 ## Built with
 

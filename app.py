@@ -29,7 +29,8 @@ from streamlit_folium import st_folium
 
 from rioclear_core import (
     ECOLI_GEOMEAN_REF, ECOLI_SINGLE_REF, MIN_SAMPLES, NITRATE_REF, TDS_REF, REF_BY_LABEL,
-    DEFAULT_WEIGHTS, CATEGORIES, clean_results, summarize_sites, county_priority, violation_categories, tr,
+    DEFAULT_WEIGHTS, CATEGORIES, WET_MM, clean_results, summarize_sites, county_priority, violation_categories,
+    wet_dry_summary, tr,
 )
 
 # ----------------------------------------------------------------------------
@@ -43,6 +44,8 @@ GEO_URL = "https://raw.githubusercontent.com/plotly/datasets/master/geojson-coun
 WQ_SITES = BASE / "data" / "processed" / "wq_sites.csv"
 WQ_RESULTS = BASE / "data" / "processed" / "wq_results.csv"
 STAMP_FILE = BASE / "data" / "processed" / "last_updated.txt"
+RAIN_FILE = BASE / "data" / "processed" / "wq_rain.csv"                 # made by fetch_rainfall.py (optional)
+CONTEXT_FILE = BASE / "data" / "processed" / "county_context.csv"       # made by fetch_census.py (optional)
 
 # Texas counties along the Rio Grande (upstream -> Gulf) with their 5-digit FIPS codes
 COUNTIES = {
@@ -175,6 +178,22 @@ def load_water_quality():
     return summ, res, notes
 
 
+@st.cache_data
+def load_rain():
+    """3-day rain before each E. coli sample, or None if fetch_rainfall.py has not been run."""
+    if not RAIN_FILE.exists():
+        return None
+    return pd.read_csv(RAIN_FILE, dtype={"site_id": str}, parse_dates=["date"])
+
+
+@st.cache_data
+def load_context():
+    """County poverty / income from the Census, or None if fetch_census.py has not been run."""
+    if not CONTEXT_FILE.exists():
+        return None
+    return pd.read_csv(CONTEXT_FILE, dtype={"fips": str}).set_index("county")
+
+
 def data_stamp():
     try:
         return STAMP_FILE.read_text(encoding="utf-8").strip()
@@ -217,6 +236,14 @@ except Exception as e:
 
 stats = county_stats(df)
 wq, wq_res, wq_notes = load_water_quality()
+rain = load_rain()
+context = load_context()
+if wq is not None and rain is not None:
+    wd = wet_dry_summary(wq_res, rain)
+    wq = wq.merge(wd, on="site_id", how="left")
+    wq.loc[wq["label"] != "E. coli", ["n_wet", "n_dry", "gm_wet", "gm_dry", "pattern"]] = np.nan
+elif wq is not None:
+    wq = wq.assign(n_wet=np.nan, n_dry=np.nan, gm_wet=np.nan, gm_dry=np.nan, pattern=np.nan)
 
 # ----------------------------------------------------------------------------
 # Sidebar
@@ -403,6 +430,8 @@ with left:
                 lines.append(t("pop_median", v=f"{r['median']:,.2f}", u=unit, band=band))
                 lines.append(t("pop_max", v=f"{r['max']:,.2f}", u=unit))
             lines.append(t("pop_trend", t=t(f"tr_{r['trend']}")))
+            if wq_label == "E. coli" and isinstance(r.get("pattern"), str):
+                lines.append(t("pop_pattern", p=t(f"pat_{r['pattern']}")))
             folium.CircleMarker(
                 location=[r["lat"], r["lon"]], radius=7, weight=1.5, color="#333333", pane="sites",
                 fill=True, fill_color=color, fill_opacity=0.9 if r["enough"] else 0.55,
@@ -524,6 +553,11 @@ with right:
             down = int((ec["trend"] == "falling").sum())
             if up or down:
                 st.markdown(f"<div class='finding'>{t('f_trend', up=up, down=down)}</div>", unsafe_allow_html=True)
+            if rain is not None:
+                pat = ec["pattern"].value_counts()
+                if pat.get("storm-driven", 0) or pat.get("chronic", 0):
+                    st.markdown(f"<div class='finding'>{t('f_rain', storm=int(pat.get('storm-driven', 0)), chronic=int(pat.get('chronic', 0)))}</div>",
+                                unsafe_allow_html=True)
             no3 = wq[(wq["label"] == "Nitrate") & wq["county"].isin(selected) & wq["enough"]]
             if len(no3):
                 st.markdown(
@@ -564,6 +598,10 @@ if selected:
             actions.append(t("a_thin", minn=MIN_SAMPLES))
         if not actions:
             actions.append(t("a_none"))
+        if context is not None and county in context.index and pd.notna(context.loc[county, "poverty_pct"]):
+            inc = context.loc[county, "median_income"]
+            actions.append(t("ctx_poverty", p=f"{context.loc[county, 'poverty_pct']:.0f}",
+                             i=f"{int(inc):,}" if pd.notna(inc) else t("na")))
         few = int(r["ecoli_sites"])
         if 0 < few < 3:
             actions.append(f"<i>{t('a_few_sites', n=few)}</i>")
@@ -593,13 +631,20 @@ if selected:
         t("col_ecoli"): [ecoli_cell(r) for _, r in pr.iterrows()],
         t("col_signals"): [f"{int(k)} / 5" for k in pr["signals_used"]],
     })
+    if context is not None:
+        table_pr[t("col_poverty")] = [context["poverty_pct"].get(c) for c in pr.index]
+        table_pr[t("col_income")] = [context["median_income"].get(c) for c in pr.index]
     st.dataframe(
         table_pr, hide_index=True, width="stretch",
         column_config={
             t("col_score"): st.column_config.ProgressColumn(t("col_score"), min_value=0, max_value=100, format="%d"),
             t("col_people"): st.column_config.NumberColumn(format="%d"),
+            t("col_poverty"): st.column_config.NumberColumn(format="%.1f%%"),
+            t("col_income"): st.column_config.NumberColumn(format="$%d"),
         },
     )
+    if context is not None:
+        st.caption(t("ctx_source", y=int(context["acs_year"].iloc[0])))
     export_pr = pr[["score", "signals_used", "main_driver_key", "systems", "population", "health_systems",
                     "pop_health", "serious", "ecoli_sites", "ecoli_over", "nitrate_sites", "nitrate_over",
                     "tds_sites", "tds_over"]].reset_index()
@@ -670,6 +715,21 @@ if wq is not None and wq_label:
             st.warning(t("site_low", n=MIN_SAMPLES))
 
         plot = hist[["date", "value"]].copy()
+        plot["weather"] = "n/a"
+        if wq_label == "E. coli" and rain is not None:
+            rr = rain[rain["site_id"] == pick].drop_duplicates("date")[["date", "rain_mm"]]
+            plot = plot.assign(date=plot["date"].dt.normalize()).merge(rr, on="date", how="left")
+            plot["weather"] = np.where(plot["rain_mm"].isna(), "n/a",
+                                       np.where(plot["rain_mm"] >= WET_MM, "wet", "dry"))
+            w1, w2, w3 = st.columns(3)
+            w1.metric(t("site_pattern"), t(f"pat_{row['pattern']}") if isinstance(row["pattern"], str) else t("na"),
+                      help=t("pat_help", mm=f"{WET_MM:g}"))
+            w2.metric(t("site_wet"), f"{row['gm_wet']:,.0f}" if pd.notna(row["gm_wet"]) else t("na"),
+                      help=f"n = {int(row['n_wet']) if pd.notna(row['n_wet']) else 0}")
+            w3.metric(t("site_dry"), f"{row['gm_dry']:,.0f}" if pd.notna(row["gm_dry"]) else t("na"),
+                      help=f"n = {int(row['n_dry']) if pd.notna(row['n_dry']) else 0}")
+        elif wq_label == "E. coli":
+            st.caption(t("rain_missing"))
         if wq_label == "E. coli":
             plot["value"] = plot["value"].clip(lower=1)   # log axis cannot show 0
         y_scale = alt.Scale(type="log") if wq_label == "E. coli" else alt.Scale(zero=True)
@@ -678,7 +738,11 @@ if wq is not None and wq_label:
             y=alt.Y("value:Q", scale=y_scale, title=f"{wq_label} ({row['unit']})"),
             tooltip=[alt.Tooltip("date:T", title=t("date")), alt.Tooltip("value:Q", title=t("value"), format=",.2f")],
         )
-        chart = base.mark_line(color=BLUE, opacity=0.5) + base.mark_point(color=BLUE, filled=True, size=60)
+        weather_colors = alt.Scale(domain=["wet", "dry", "n/a"], range=[BLUE, YELLOW, GREY])
+        legend = alt.Legend(title=None, labelExpr="datum.value == 'wet' ? '" + t("wet_word") + "' : datum.value == 'dry' ? '"
+                            + t("dry_word") + "' : ''") if (plot["weather"] != "n/a").any() else None
+        chart = base.mark_line(color=BLUE, opacity=0.4) + base.mark_point(filled=True, size=70, opacity=0.95).encode(
+            color=alt.Color("weather:N", scale=weather_colors, legend=legend))
         if wq_label == "E. coli":
             refs = pd.DataFrame({"y": [ECOLI_GEOMEAN_REF, ECOLI_SINGLE_REF]})
         else:

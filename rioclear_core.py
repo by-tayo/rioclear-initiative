@@ -30,6 +30,16 @@ REF_BY_LABEL = {"Nitrate": NITRATE_REF, "Total dissolved solids": TDS_REF}
 CONCENTRATION_UNITS_TDS = {"mg/l", "ppm"}   # tons/day and tons/acre-ft are loads, not concentrations
 
 
+COUNTIES = {
+    "El Paso": "48141", "Hudspeth": "48229", "Presidio": "48377", "Brewster": "48043",
+    "Terrell": "48443", "Val Verde": "48465", "Kinney": "48271", "Maverick": "48323",
+    "Webb": "48479", "Zapata": "48505", "Starr": "48427", "Hidalgo": "48215",
+    "Cameron": "48061",
+}
+WET_MM = 5.0               # 3-day rain (mm) at or above this makes a sample "wet weather" (screening choice, about 0.2 in)
+RAIN_WINDOW_DAYS = 3       # rain on the sample day and the 2 days before
+MIN_EACH = 3               # a site needs this many wet AND dry samples to be classified
+
 # ----------------------------------------------------------------------------
 # 1. Cleaning
 # ----------------------------------------------------------------------------
@@ -198,6 +208,58 @@ def county_priority(stats: pd.DataFrame, wq: pd.DataFrame | None, counties,
 
 
 # ----------------------------------------------------------------------------
+# 4b. Rain: do high E. coli readings follow storms?
+# ----------------------------------------------------------------------------
+def antecedent_rain(daily: pd.Series, dates, window: int = RAIN_WINDOW_DAYS) -> pd.Series:
+    """Rain (mm) summed over `window` days ending on each date. `daily` is indexed by calendar day.
+
+    Returns NaN for a date when any day in its window is missing (for example the last few days
+    before today, which the weather archive has not filled in yet).
+    """
+    daily = daily.copy()
+    daily.index = pd.to_datetime(daily.index).normalize()
+    daily = daily[~daily.index.duplicated()].asfreq("D")
+    rolled = daily.rolling(window, min_periods=window).sum()
+    return rolled.reindex(pd.to_datetime(pd.Index(dates)).normalize())
+
+
+def wet_dry_summary(res: pd.DataFrame, rain: pd.DataFrame) -> pd.DataFrame:
+    """Per E. coli site: geometric mean in wet vs dry weather, and what that suggests.
+
+    res  : cleaned results (site_id, label, value, date)
+    rain : site_id, date, rain_mm  (3-day rain ending on each sample date; made by fetch_rainfall.py)
+
+    pattern: 'storm-driven' (above 126 only when it rained), 'chronic' (above 126 in dry weather too),
+             'clean' (at or below 126 either way), 'not enough' (fewer than MIN_EACH wet or dry samples).
+    """
+    cols = ["site_id", "n_wet", "n_dry", "gm_wet", "gm_dry", "pattern"]
+    if rain is None or rain.empty:
+        return pd.DataFrame(columns=cols)
+    ec = res[res["label"] == "E. coli"].copy()
+    ec["date"] = pd.to_datetime(ec["date"]).dt.normalize()
+    rn = rain.copy()
+    rn["date"] = pd.to_datetime(rn["date"]).dt.normalize()
+    m = ec.merge(rn.drop_duplicates(["site_id", "date"]), on=["site_id", "date"], how="inner").dropna(subset=["rain_mm"])
+    rows = []
+    for sid, g in m.groupby("site_id"):
+        wet = g[g["rain_mm"] >= WET_MM]["value"].clip(lower=1)
+        dry = g[g["rain_mm"] < WET_MM]["value"].clip(lower=1)
+        gm = lambda v: float(np.exp(np.log(v).mean())) if len(v) else np.nan  # noqa: E731
+        gm_w, gm_d = gm(wet), gm(dry)
+        if len(wet) < MIN_EACH or len(dry) < MIN_EACH:
+            pattern = "not enough"
+        elif gm_d > ECOLI_GEOMEAN_REF:
+            pattern = "chronic"
+        elif gm_w > ECOLI_GEOMEAN_REF:
+            pattern = "storm-driven"
+        else:
+            pattern = "clean"
+        rows.append({"site_id": sid, "n_wet": len(wet), "n_dry": len(dry), "gm_wet": gm_w, "gm_dry": gm_d,
+                     "pattern": pattern})
+    return pd.DataFrame(rows, columns=cols)
+
+
+# ----------------------------------------------------------------------------
 # 5. What the drinking-water violations are for (from the ECHO "contaminants in violation" columns)
 # ----------------------------------------------------------------------------
 VIOLATION_COLS = {"3yr": "SDWA_CONTAMINANTS_IN_VIOL_3YR", "current": "SDWA_CONTAMINANTS_IN_CUR_VIOL"}
@@ -352,6 +414,24 @@ STRINGS = {
         "viol_name": "System",
         "viol_what": "Contaminants / rules",
         "viol_dl": "Download violation detail (CSV)",
+        "rain_header": "Rain and E. coli",
+        "rain_missing": "No rainfall file yet. Run `python fetch_rainfall.py` to see whether high E. coli follows storms.",
+        "pat_storm-driven": "storm-driven",
+        "pat_chronic": "chronic",
+        "pat_clean": "clean",
+        "pat_not enough": "not enough wet/dry samples",
+        "pat_help": "Storm-driven: above 126 only after rain (runoff or overflows). Chronic: above 126 in dry weather too (a steady source). Wet = {mm} mm or more of rain in the 3 days up to the sample.",
+        "f_rain": "Of the river sites with enough wet- and dry-weather samples, <b>{storm}</b> are <b>storm-driven</b> and <b>{chronic}</b> are <b>chronic</b> E. coli problems.",
+        "site_wet": "E. coli after rain (geo. mean)",
+        "site_dry": "E. coli in dry weather (geo. mean)",
+        "site_pattern": "Pattern",
+        "wet_word": "Wet weather",
+        "dry_word": "Dry weather",
+        "pop_pattern": "Pattern: {p}",
+        "ctx_poverty": "Poverty rate {p}% &middot; median household income ${i}",
+        "col_poverty": "Poverty rate",
+        "col_income": "Median household income",
+        "ctx_source": "Poverty and income: U.S. Census Bureau, American Community Survey 5-year estimates ({y}).",
         "col_county": "County",
         "col_score": "Priority score",
         "col_driver": "Main driver",
@@ -510,6 +590,24 @@ STRINGS = {
         "viol_name": "Sistema",
         "viol_what": "Contaminantes / reglas",
         "viol_dl": "Descargar detalle de violaciones (CSV)",
+        "rain_header": "Lluvia y E. coli",
+        "rain_missing": "Aún no hay archivo de lluvia. Ejecute `python fetch_rainfall.py` para ver si la E. coli alta sigue a las tormentas.",
+        "pat_storm-driven": "por tormentas",
+        "pat_chronic": "crónico",
+        "pat_clean": "limpio",
+        "pat_not enough": "muestras insuficientes (lluvia/seco)",
+        "pat_help": "Por tormentas: sobre 126 solo después de lluvia (escurrimiento o desbordes). Crónico: sobre 126 también en tiempo seco (una fuente constante). Húmedo = {mm} mm o más de lluvia en los 3 días hasta la muestra.",
+        "f_rain": "De los sitios del río con suficientes muestras en tiempo húmedo y seco, <b>{storm}</b> tienen problemas de E. coli <b>por tormentas</b> y <b>{chronic}</b> <b>crónicos</b>.",
+        "site_wet": "E. coli después de lluvia (media geom.)",
+        "site_dry": "E. coli en tiempo seco (media geom.)",
+        "site_pattern": "Patrón",
+        "wet_word": "Tiempo húmedo",
+        "dry_word": "Tiempo seco",
+        "pop_pattern": "Patrón: {p}",
+        "ctx_poverty": "Tasa de pobreza {p}% &middot; ingreso mediano del hogar ${i}",
+        "col_poverty": "Tasa de pobreza",
+        "col_income": "Ingreso mediano del hogar",
+        "ctx_source": "Pobreza e ingresos: Oficina del Censo de EE. UU., estimaciones a 5 años de la Encuesta sobre la Comunidad Estadounidense ({y}).",
         "col_county": "Condado",
         "col_score": "Puntuación de prioridad",
         "col_driver": "Factor principal",

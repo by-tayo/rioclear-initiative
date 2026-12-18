@@ -166,3 +166,80 @@ def test_violation_categories_one_row_per_system_and_group():
     assert "HAA5" in vc.loc[vc["category"] == "dbp", "contaminants"].iat[0]
     assert violation_categories(df, "current").empty
     assert violation_categories(df.drop(columns=["SDWA_CONTAMINANTS_IN_VIOL_3YR"]), "3yr").empty
+
+
+# ---- rain -------------------------------------------------------------------
+from rioclear_core import antecedent_rain, wet_dry_summary, WET_MM  # noqa: E402
+
+
+def test_antecedent_rain_sums_three_days_ending_on_sample():
+    daily = pd.Series([0, 0, 10, 2, 0, 0], index=pd.date_range("2022-01-01", periods=6))
+    out = antecedent_rain(daily, ["2022-01-03", "2022-01-04", "2022-01-06"])
+    assert out.tolist() == [10.0, 12.0, 2.0]
+    assert np.isnan(antecedent_rain(daily, ["2022-01-02"]).iat[0])     # window not complete yet
+    assert np.isnan(antecedent_rain(daily, ["2022-02-01"]).iat[0])     # outside the archive
+
+
+def _ec_and_rain(wet_vals, dry_vals):
+    rows, rain = [], []
+    for i, v in enumerate(wet_vals):
+        d = f"2022-03-{i + 1:02d}"; rows.append(("S", "E. coli", v, None, d)); rain.append(("S", d, WET_MM + 5))
+    for i, v in enumerate(dry_vals):
+        d = f"2022-04-{i + 1:02d}"; rows.append(("S", "E. coli", v, None, d)); rain.append(("S", d, 0.0))
+    res, _ = clean_results(results(rows))
+    return res, pd.DataFrame(rain, columns=["site_id", "date", "rain_mm"])
+
+
+@pytest.mark.parametrize("wet,dry,pattern", [
+    ([1000] * 4, [20] * 4, "storm-driven"),
+    ([1000] * 4, [900] * 4, "chronic"),
+    ([20] * 4, [30] * 4, "clean"),
+    ([1000] * 2, [20] * 4, "not enough"),
+])
+def test_wet_dry_pattern(wet, dry, pattern):
+    res, rain = _ec_and_rain(wet, dry)
+    out = wet_dry_summary(res, rain).iloc[0]
+    assert out["pattern"] == pattern
+
+
+def test_wet_dry_summary_without_rain_is_empty():
+    res, _ = _ec_and_rain([1] * 3, [1] * 3)
+    assert wet_dry_summary(res, None).empty
+
+
+# ---- fetch scripts (the web calls are faked: nothing here touches the internet) ----
+class FakeResp:
+    def __init__(self, status, payload=None):
+        self.status_code, self._p = status, payload
+
+    def json(self):
+        return self._p
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+def test_fetch_daily_precip_parses_and_retries():
+    import fetch_rainfall
+    calls = []
+    payload = {"daily": {"time": ["2022-01-01", "2022-01-02"], "precipitation_sum": [1.5, None]}}
+
+    def fake_get(url, params, timeout):
+        calls.append(params)
+        return FakeResp(429) if len(calls) == 1 else FakeResp(200, payload)
+
+    s = fetch_rainfall.fetch_daily_precip(31.8, -106.5, "2022-01-01", "2022-01-02", get=fake_get, sleep=lambda x: None)
+    assert len(calls) == 2 and calls[0]["daily"] == "precipitation_sum"
+    assert s.iloc[0] == 1.5 and np.isnan(s.iloc[1]) and str(s.index[0].date()) == "2022-01-01"
+
+
+def test_parse_acs_filters_to_border_counties_and_clears_sentinels():
+    import fetch_census
+    rows = [["NAME", "B01003_001E", "B19013_001E", "B17001_001E", "B17001_002E", "state", "county"],
+            ["El Paso County, Texas", "865000", "55000", "850000", "170000", "48", "141"],
+            ["Zapata County, Texas", "13000", "-666666666", "12900", "3000", "48", "505"],
+            ["Harris County, Texas", "4700000", "70000", "4600000", "700000", "48", "201"]]
+    out = fetch_census.parse_acs(rows, 2024)
+    assert out["county"].tolist() == ["El Paso", "Zapata"]
+    assert out.loc[0, "poverty_pct"] == 20.0 and pd.isna(out.loc[1, "median_income"])
