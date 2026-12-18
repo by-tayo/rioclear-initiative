@@ -7,9 +7,15 @@ Source: U.S. Census Bureau, American Community Survey (ACS) 5-year estimates, co
 Saves data/processed/county_context.csv:
     county, fips, population, median_income, poverty_pct, acs_year
 
+The Census now asks for a free API key (instant, by email):  https://api.census.gov/data/key_signup.html
+Give it to the script one of two ways (never save the key in a file you commit):
+    export CENSUS_API_KEY=your_key_here         (Mac / Linux / Codespaces)
+    $env:CENSUS_API_KEY = "your_key_here"       (Windows PowerShell)
+
 Run from the project folder:  python fetch_census.py
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -50,24 +56,33 @@ def parse_acs(rows, year):
     return out.sort_values("county", key=lambda s: s.map(order)).reset_index(drop=True)
 
 
-def download(year, get=requests.get):
+def download(year, get=requests.get, key=None):
     """One ACS year. The query is written out by hand: the Census service is picky about how
     ':' and '*' are written, and the automatic encoding in requests can make it answer with an empty page."""
     url = f"https://api.census.gov/data/{year}/acs/acs5?get={VARS}&for=county:*&in=state:48"
+    if key:
+        url += f"&key={key}"
     r = get(url, headers={"User-Agent": "Mozilla/5.0 (RioClear Initiative)", "Accept": "application/json"}, timeout=60)
     if r.status_code != 200:
         raise RuntimeError(f"HTTP {r.status_code}: {r.text[:150]!r}")
     try:
         return r.json()
     except ValueError:
+        if "Missing Key" in r.text or "Invalid Key" in r.text:
+            raise RuntimeError("the Census needs a valid API key (free: https://api.census.gov/data/key_signup.html)")
         raise RuntimeError(f"the Census answered, but not with data. HTTP 200, first characters: {r.text[:150]!r}")
 
 
 def main(get=requests.get):
+    key = os.environ.get("CENSUS_API_KEY", "").strip()
+    if not key:
+        sys.exit("No Census API key found. Get a free one (it arrives by email in a minute):\n"
+                 "  https://api.census.gov/data/key_signup.html\n"
+                 "then run:  export CENSUS_API_KEY=your_key_here   and run this script again.")
     last_error = None
     for year in YEARS:
         try:
-            out = parse_acs(download(year, get), year)
+            out = parse_acs(download(year, get, key), year)
             break
         except Exception as e:
             last_error = e

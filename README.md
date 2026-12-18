@@ -45,7 +45,7 @@ High river bacteria levels do not mean tap water is unsafe. This is a screening 
 1. `setup_data.py` downloads EPA ECHO data and keeps the 509 systems in the 13 border counties.
 2. `water_quality.py` queries both Water Quality Portal services (older + WQX3.0), fixes unit issues, removes 1,115 duplicate rows, and places each site in its county with a point-in-polygon test.
 3. `rioclear_core.py` holds the cleaning, trend, scoring and translation logic (tested in `tests/`).
-4. `fetch_rainfall.py` (Open-Meteo archive, free, no key) adds the rain in the 3 days up to each E. coli sample, and `fetch_census.py` (Census ACS 5-year) adds county poverty and income. Both are optional: the dashboard works without them and shows a hint.
+4. `fetch_rainfall.py` (Open-Meteo archive, free, no key) adds the rain in the 3 days up to each E. coli sample, and `fetch_census.py` (Census ACS 5-year, needs a free API key in the `CENSUS_API_KEY` environment variable) adds county poverty and income. Both are optional: the dashboard works without them and shows a hint.
 5. `app.py` is a Streamlit dashboard that reads the cleaned files and draws the map, findings, ranking and site detail.
 
 **Priority score (0-100):** the weighted average of up to five shares, each between 0% and 100%: systems with a health-based flag, serious violators, and river sites above the E. coli (126 per 100 mL), nitrate (10 mg/L as N) and salinity (500 mg/L) yardsticks. The score is absolute, so a county scores 0 only if nothing is flagged, whatever the other counties look like. Only river sites with 5+ samples count, counties with no monitoring for a signal are scored on the signals they have, and the table shows how many signals that was. Weights and "share of systems vs share of people served" can be changed in the sidebar.
@@ -63,6 +63,7 @@ pip install -r requirements.txt
 python setup_data.py            
 python water_quality.py         
 python fetch_rainfall.py        # optional: rain before each sample
+export CENSUS_API_KEY=your_free_key   # https://api.census.gov/data/key_signup.html
 python fetch_census.py          # optional: county poverty and income
 streamlit run app.py
 ```

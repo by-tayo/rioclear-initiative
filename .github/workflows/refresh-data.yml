@@ -26,7 +26,11 @@ jobs:
       - name: Download rainfall for each sampling site
         run: python fetch_rainfall.py --refresh
       - name: Download Census poverty and income
-        run: python fetch_census.py
+        # Needs a free key stored in the repo: Settings > Secrets and variables > Actions > CENSUS_API_KEY
+        env:
+          CENSUS_API_KEY: ${{ secrets.CENSUS_API_KEY }}
+        run: |
+          if [ -n "$CENSUS_API_KEY" ]; then python fetch_census.py; else echo "No CENSUS_API_KEY secret set; keeping the existing county_context.csv"; fi
       - name: Download drinking-water data
         run: python setup_data.py
       - name: Open pull request if data changed

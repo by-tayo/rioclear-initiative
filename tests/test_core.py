@@ -281,6 +281,28 @@ def test_census_download_reports_what_the_census_said():
         fetch_census.download(2024, get=lambda url, headers, timeout: Resp())
 
 
+def test_census_key_is_added_and_missing_key_is_explained(monkeypatch):
+    import fetch_census
+    seen = []
+
+    class Ok:
+        status_code = 200
+        def json(self): return [["NAME"], ["x"]]
+
+    fetch_census.download(2024, get=lambda url, headers, timeout: (seen.append(url), Ok())[1], key="ABC123")
+    assert seen[0].endswith("&key=ABC123")
+
+    class NoKey:
+        status_code, text = 200, "<title>Missing Key</title>"
+        def json(self): raise ValueError
+
+    with pytest.raises(RuntimeError, match="API key"):
+        fetch_census.download(2024, get=lambda url, headers, timeout: NoKey())
+    monkeypatch.delenv("CENSUS_API_KEY", raising=False)
+    with pytest.raises(SystemExit, match="No Census API key"):
+        fetch_census.main()
+
+
 def test_census_download_url_is_written_by_hand():
     import fetch_census
     seen = []
