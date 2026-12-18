@@ -21,6 +21,7 @@ What this does:
 Run from the project folder:  python water_quality.py
 """
 
+import datetime
 import io
 import re
 import sys
@@ -39,6 +40,7 @@ BASE = Path(__file__).resolve().parent
 RAW = BASE / "data" / "raw"
 PROC = BASE / "data" / "processed"
 GEO_CACHE = RAW / "us_counties.geojson"
+GEO_BUNDLED = BASE / "data" / "geo" / "tx_border_counties.geojson"   # committed to the repo, no download needed
 GEO_URL = "https://raw.githubusercontent.com/plotly/datasets/master/geojson-counties-fips.json"
 
 COUNTIES = {
@@ -186,12 +188,15 @@ def standardize(df, fields, label):
 # County assignment (pure-Python point-in-polygon, no GIS install needed)
 # ----------------------------------------------------------------------------
 def load_county_shapes():
-    if not GEO_CACHE.exists():
-        GEO_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        req = urllib.request.Request(GEO_URL, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            GEO_CACHE.write_bytes(r.read())
-    geo = json.loads(GEO_CACHE.read_text(encoding="utf-8"))
+    if GEO_BUNDLED.exists():
+        geo = json.loads(GEO_BUNDLED.read_text(encoding="utf-8"))
+    else:
+        if not GEO_CACHE.exists():
+            GEO_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            req = urllib.request.Request(GEO_URL, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                GEO_CACHE.write_bytes(r.read())
+        geo = json.loads(GEO_CACHE.read_text(encoding="utf-8"))
     by_fips = {v: k for k, v in COUNTIES.items()}
     shapes = []
     for ft in geo["features"]:
@@ -297,6 +302,8 @@ def main():
     sites[["site_id", "site_name", "org", "lat", "lon", "county"]].to_csv(PROC / "wq_sites.csv", index=False)
     res[["site_id", "label", "characteristic", "value", "unit", "date", "org"]].to_csv(
         PROC / "wq_results.csv", index=False)
+    # The dashboard shows this as "portal download refreshed ..."
+    (PROC / "last_updated.txt").write_text(datetime.date.today().isoformat() + "\n", encoding="utf-8")
 
     step("RESULT")
     print(f"Sampling sites: {len(sites):,}   Sample results: {len(res):,}")

@@ -1,11 +1,15 @@
 """
-Rio Grande Water Surveillance - Step 2: interactive dashboard
--------------------------------------------------------------
-Layout:  sidebar (filters)  |  map (left)  +  key findings (right)  |  system table (bottom)
+RioClear Initiative - interactive dashboard
+-------------------------------------------
+Layout:  sidebar (filters)  |  map (left)  +  key findings (right)  |  priority ranking
+         |  river site detail  |  water-system table
 
 Data:
   - data/processed/tx_border_water_systems.csv   (made by setup_data.py, EPA ECHO SDWA)
-  - County shapes: plotly's public US-counties GeoJSON (downloaded once, cached in data/raw/)
+  - data/processed/wq_sites.csv, wq_results.csv  (made by water_quality.py, Water Quality Portal)
+  - data/geo/tx_border_counties.geojson          (13 county outlines, bundled with the repo)
+
+All scoring, unit cleaning, trend and text logic lives in rioclear_core.py (and is tested in tests/).
 
 Run:  streamlit run app.py
 """
@@ -15,6 +19,7 @@ import re
 import urllib.request
 from pathlib import Path
 
+import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -22,21 +27,22 @@ import folium
 import branca.colormap as cm
 from streamlit_folium import st_folium
 
+from rioclear_core import (
+    ECOLI_GEOMEAN_REF, ECOLI_SINGLE_REF, MIN_SAMPLES, NITRATE_REF, TDS_REF, REF_BY_LABEL,
+    DEFAULT_WEIGHTS, clean_results, summarize_sites, county_priority, tr,
+)
+
 # ----------------------------------------------------------------------------
 # Paths and constants
 # ----------------------------------------------------------------------------
 BASE = Path(__file__).resolve().parent
 DATA_CSV = BASE / "data" / "processed" / "tx_border_water_systems.csv"
-GEO_CACHE = BASE / "data" / "raw" / "us_counties.geojson"
+GEO_FILE = BASE / "data" / "geo" / "tx_border_counties.geojson"
+GEO_CACHE = BASE / "data" / "raw" / "us_counties.geojson"      # fallback only
 GEO_URL = "https://raw.githubusercontent.com/plotly/datasets/master/geojson-counties-fips.json"
 WQ_SITES = BASE / "data" / "processed" / "wq_sites.csv"
 WQ_RESULTS = BASE / "data" / "processed" / "wq_results.csv"
-
-# E. coli reference values (CFU or MPN per 100 mL) used for SCREENING only:
-#  126 = EPA / Texas geometric-mean criterion for primary contact recreation in freshwater
-#  399 = Texas single-sample criterion for primary contact recreation
-ECOLI_GEOMEAN_REF = 126
-ECOLI_SINGLE_REF = 399
+STAMP_FILE = BASE / "data" / "processed" / "last_updated.txt"
 
 # Texas counties along the Rio Grande (upstream -> Gulf) with their 5-digit FIPS codes
 COUNTIES = {
@@ -47,7 +53,7 @@ COUNTIES = {
 }
 
 # Palette: geographic blue / green / yellow
-BLUE, GREEN, YELLOW = "#1f5f99", "#3a9d5d", "#e8c547"
+BLUE, GREEN, YELLOW, ORANGE, GREY = "#1f5f99", "#3a9d5d", "#e8c547", "#d95f02", "#9e9e9e"
 SCALE = ["#fdf6c3", YELLOW, "#8cc37a", GREEN, "#2b8cbe", BLUE]
 
 # One color per county, alternating blue / green / yellow so neighbors never match
@@ -73,6 +79,17 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+# ----------------------------------------------------------------------------
+# Language (first thing in the sidebar so every label can use it)
+# ----------------------------------------------------------------------------
+lang_choice = st.sidebar.radio("Language / Idioma", ["English", "Español"], horizontal=True)
+LANG = "es" if lang_choice == "Español" else "en"
+
+
+def t(key, **kw):
+    return tr(LANG, key, **kw)
+
 
 # ----------------------------------------------------------------------------
 # Column detection (ECHO column names are discovered, not assumed)
@@ -130,6 +147,10 @@ def load_systems():
 
 @st.cache_data
 def load_geo():
+    """County outlines: the bundled 13-county file, or (fallback) a one-time download."""
+    if GEO_FILE.exists():
+        with open(GEO_FILE, encoding="utf-8") as f:
+            return json.load(f)
     if not GEO_CACHE.exists():
         GEO_CACHE.parent.mkdir(parents=True, exist_ok=True)
         req = urllib.request.Request(GEO_URL, headers={"User-Agent": "Mozilla/5.0"})
@@ -144,26 +165,21 @@ def load_geo():
 
 @st.cache_data
 def load_water_quality():
-    """Per-site, per-measurement summary. Returns None if Step 3 data isn't there yet."""
+    """Cleaned river results, per-site summaries and cleaning notes. (None, None, {}) if Step 3 is missing."""
     if not (WQ_SITES.exists() and WQ_RESULTS.exists()):
-        return None
+        return None, None, {}
     sites = pd.read_csv(WQ_SITES, dtype={"site_id": str})
     res = pd.read_csv(WQ_RESULTS, dtype={"site_id": str}, parse_dates=["date"])
-    res = res[res["value"] >= 0]
-    rows = []
-    for (sid, label), g in res.groupby(["site_id", "label"]):
-        v = g["value"]
-        row = {"site_id": sid, "label": label, "n": len(v), "median": v.median(), "max": v.max(),
-               "latest": g["date"].max(), "unit": g["unit"].mode().iat[0] if g["unit"].notna().any() else ""}
-        if label == "E. coli":
-            pos = v.clip(lower=1)  # geometric mean needs positive values
-            row["geomean"] = float(np.exp(np.log(pos).mean()))
-            row["pct_over_single"] = round(100 * (v > ECOLI_SINGLE_REF).mean(), 1)
-        rows.append(row)
-    summ = pd.DataFrame(rows)
-    if summ.empty:
+    res, notes = clean_results(res)
+    summ = summarize_sites(res, sites)
+    return summ, res, notes
+
+
+def data_stamp():
+    try:
+        return STAMP_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
         return None
-    return summ.merge(sites, on="site_id", how="inner")
 
 
 def county_stats(df):
@@ -190,75 +206,102 @@ def county_stats(df):
 # ----------------------------------------------------------------------------
 df, found = load_systems()
 if df is None:
-    st.error("Data file not found. Run `python setup_data.py` first, from this same folder.")
+    st.error(t("err_data"))
     st.stop()
 
 try:
     geo = load_geo()
 except Exception as e:
-    st.error(f"Could not download county shapes: {e}\nCheck Wi-Fi, then refresh the page.")
+    st.error(t("err_geo", e=e))
     st.stop()
 
 stats = county_stats(df)
-wq = load_water_quality()
+wq, wq_res, wq_notes = load_water_quality()
 
 # ----------------------------------------------------------------------------
 # Sidebar
 # ----------------------------------------------------------------------------
-st.sidebar.header("Filters")
-selected = st.sidebar.multiselect("Counties", list(COUNTIES), default=list(COUNTIES))
+st.sidebar.header(t("filters"))
+selected = st.sidebar.multiselect(t("counties"), list(COUNTIES), default=list(COUNTIES))
 
-metrics = {"Number of water systems": "systems"}
+metrics = {t("m_systems"): "systems"}
 if found["health"]:
-    metrics["% of systems with health-based violation flag"] = "pct_health"
-    metrics["People served by flagged systems"] = "pop_health"
+    metrics[t("m_pct_health")] = "pct_health"
+    metrics[t("m_pop_health")] = "pop_health"
 if found["serious"]:
-    metrics["Serious violators"] = "serious"
+    metrics[t("m_serious")] = "serious"
 if found["qtrs_vio"]:
-    metrics["Quarters with violations (total)"] = "qtrs"
+    metrics[t("m_qtrs")] = "qtrs"
 if found["population"]:
-    metrics["Total population served"] = "population"
+    metrics[t("m_pop")] = "population"
 
-map_mode = st.sidebar.radio("Map coloring", ["Distinct color per county", "Heat scale by a metric"])
-if map_mode == "Heat scale by a metric":
-    metric_label = st.sidebar.radio("Color the map by", list(metrics), index=min(1, len(metrics) - 1))
+map_mode = st.sidebar.radio(t("map_coloring"), ["distinct", "heat"],
+                            format_func=lambda k: t("map_distinct") if k == "distinct" else t("map_heat"))
+if map_mode == "heat":
+    metric_label = st.sidebar.radio(t("color_by"), list(metrics), index=min(1, len(metrics) - 1))
 else:
-    metric_label = "Number of water systems"
+    metric_label = t("m_systems")
 metric = metrics[metric_label]
 
 st.sidebar.markdown("---")
-st.sidebar.subheader("Surface water quality")
+st.sidebar.subheader(t("sw_header"))
 if wq is None:
-    st.sidebar.info("Run `python water_quality.py` to add surface-water sampling sites.")
-    show_wq, wq_label = False, None
+    st.sidebar.info(t("sw_missing"))
+    show_wq, wq_label, only_enough = False, None, False
 else:
-    show_wq = st.sidebar.checkbox("Show sampling sites", value=True)
+    show_wq = st.sidebar.checkbox(t("sw_show"), value=True)
     labels = [l for l in ["E. coli", "Nitrate", "Total dissolved solids"] if l in set(wq["label"])]
-    wq_label = st.sidebar.selectbox("Measurement", labels)
+    wq_label = st.sidebar.selectbox(t("sw_measure"), labels)
+    only_enough = st.sidebar.checkbox(t("sw_hide_low", n=MIN_SAMPLES), value=False)
+
+with st.sidebar.expander(t("weights_title")):
+    by_people = st.radio(t("w_by"), [False, True],
+                         format_func=lambda v: t("w_by_people") if v else t("w_by_systems"))
+    weights = {
+        "health": st.slider(t("w_health"), 0.0, 2.0, DEFAULT_WEIGHTS["health"], 0.25),
+        "serious": st.slider(t("w_serious"), 0.0, 2.0, DEFAULT_WEIGHTS["serious"], 0.25),
+        "ecoli": st.slider(t("w_ecoli"), 0.0, 2.0, DEFAULT_WEIGHTS["ecoli"], 0.25),
+        "nitrate": st.slider(t("w_nitrate"), 0.0, 2.0, DEFAULT_WEIGHTS["nitrate"], 0.25),
+        "tds": st.slider(t("w_tds"), 0.0, 2.0, DEFAULT_WEIGHTS["tds"], 0.25),
+    }
 st.sidebar.markdown("---")
 
-map_height = st.sidebar.slider("Map height (px)", 450, 1000, 650, step=50,
-                               help="Make the map taller for full-screen screenshots.")
+map_height = st.sidebar.slider(t("map_height"), 450, 1000, 650, step=50, help=t("map_height_help"))
 
-with st.sidebar.expander("Detected data columns"):
+with st.sidebar.expander(t("cols_detected")):
     for k, v in found.items():
         st.write(f"**{k}** → {v if v else '❌ not found'}")
 
-st.sidebar.caption("Source: EPA ECHO Drinking Water System Search dataset (SDWIS, refreshed quarterly).")
+if wq_notes:
+    with st.sidebar.expander(t("data_notes")):
+        if wq_notes.get("ecoli_blank_unit"):
+            st.write("• " + t("note_ecoli", n=f"{wq_notes['ecoli_blank_unit']:,}"))
+        if wq_notes.get("nitrate_converted"):
+            st.write("• " + t("note_nitrate", n=wq_notes["nitrate_converted"]))
+        if wq_notes.get("tds_load_dropped"):
+            st.write("• " + t("note_tds", n=wq_notes["tds_load_dropped"]))
+        if wq_notes.get("negative_dropped"):
+            st.write("• " + t("note_neg", n=wq_notes["negative_dropped"]))
+
+st.sidebar.caption(t("source_caption"))
 
 # ----------------------------------------------------------------------------
 # Header
 # ----------------------------------------------------------------------------
-st.title("💧 Rio Grande Water Surveillance")
-st.caption("Drinking water compliance across the 13 Texas counties along the Rio Grande - El Paso to Cameron.")
+st.title(t("title"))
+st.caption(t("subtitle"))
+if wq_res is not None:
+    latest = f"{wq_res['date'].max():%Y-%m-%d}"
+    stamp = data_stamp()
+    st.caption(t("fresh", latest=latest, stamp=stamp) if stamp else t("fresh_nostamp", latest=latest))
 
 view = stats.loc[selected] if selected else stats.iloc[0:0]
 
 k1, k2, k3, k4 = st.columns(4)
-k1.metric("Water systems", f"{int(view['systems'].sum()):,}")
-k2.metric("Population served", f"{int(view['population'].sum()):,}")
-k3.metric("Systems with health-based flag", f"{int(view['health_systems'].sum()):,}" if found["health"] else "n/a")
-k4.metric("Serious violators", f"{int(view['serious'].sum()):,}" if found["serious"] else "n/a")
+k1.metric(t("kpi_systems"), f"{int(view['systems'].sum()):,}")
+k2.metric(t("kpi_pop"), f"{int(view['population'].sum()):,}")
+k3.metric(t("kpi_health"), f"{int(view['health_systems'].sum()):,}" if found["health"] else t("na"))
+k4.metric(t("kpi_serious"), f"{int(view['serious'].sum()):,}" if found["serious"] else t("na"))
 
 # ----------------------------------------------------------------------------
 # Map + findings
@@ -282,14 +325,14 @@ with left:
             "selected": name in selected,
             "t_systems": f"{int(s['systems']):,}",
             "t_pop": f"{int(s['population']):,}",
-            "t_serious": f"{int(s['serious'])}" if found["serious"] else "n/a",
+            "t_serious": f"{int(s['serious'])}" if found["serious"] else t("na"),
         })
 
     def style(ft):
         p = ft["properties"]
         if not p["selected"]:
             return {"fillColor": "#d9d9d9", "color": "#999999", "weight": 1, "fillOpacity": 0.4}
-        if map_mode == "Distinct color per county":
+        if map_mode == "distinct":
             fill = COUNTY_COLORS[p["county"]]
         else:
             fill = colormap(p["value"])
@@ -308,70 +351,84 @@ with left:
         highlight_function=lambda ft: {"weight": 4, "color": YELLOW},
         tooltip=folium.GeoJsonTooltip(
             fields=["county", "t_systems", "t_pop", "t_serious"],
-            aliases=["County", "Water systems", "Population served", "Serious violators"],
+            aliases=[t("tip_county"), t("tip_systems"), t("tip_pop"), t("tip_serious")],
             sticky=True,
         ),
     ).add_to(m)
-    if map_mode == "Heat scale by a metric":
+    if map_mode == "heat":
         colormap.add_to(m)
 
     # River / surface-water sampling sites
     if show_wq and wq_label:
         sub = wq[(wq["label"] == wq_label) & (wq["county"].isin(selected))].copy()
+        if only_enough:
+            sub = sub[sub["enough"]]
         # Custom pane above the county-name labels (Leaflet marker pane is z-index 600)
         folium.map.CustomPane("sites", z_index=650).add_to(m)
-        layer = folium.FeatureGroup(name=f"Sampling sites: {wq_label}")
+        layer = folium.FeatureGroup(name=f"{wq_label}")
+        enough_sub = sub[sub["enough"]]
         if wq_label == "E. coli":
             def site_color(r):
+                if not r["enough"]:
+                    return GREY, t("band_low_n")
                 if r["geomean"] > ECOLI_SINGLE_REF:
-                    return "#d95f02", f"above {ECOLI_SINGLE_REF}"
+                    return ORANGE, t("band_above", x=ECOLI_SINGLE_REF)
                 if r["geomean"] > ECOLI_GEOMEAN_REF:
                     return YELLOW, f"{ECOLI_GEOMEAN_REF}-{ECOLI_SINGLE_REF}"
-                return GREEN, f"at or below {ECOLI_GEOMEAN_REF}"
+                return GREEN, t("band_at_or_below", x=ECOLI_GEOMEAN_REF)
         else:
-            q1, q2 = sub["median"].quantile([1 / 3, 2 / 3]) if len(sub) else (0, 0)
+            q1, q2 = enough_sub["median"].quantile([1 / 3, 2 / 3]) if len(enough_sub) else (0, 0)
+
             def site_color(r):
+                if not r["enough"]:
+                    return GREY, t("band_low_n")
                 if r["median"] > q2:
-                    return "#d95f02", "highest third of sites"
+                    return ORANGE, t("band_hi3")
                 if r["median"] > q1:
-                    return YELLOW, "middle third of sites"
-                return GREEN, "lowest third of sites"
+                    return YELLOW, t("band_mid3")
+                return GREEN, t("band_lo3")
 
         for _, r in sub.iterrows():
             color, band = site_color(r)
             unit = r["unit"] if isinstance(r["unit"], str) else ""
             lines = [
                 f"<b>{r['site_name']}</b>",
-                f"{r['county']} County &middot; {r['org']}",
-                f"<hr style='margin:4px 0'>{wq_label}: <b>{int(r['n'])}</b> samples, latest {r['latest']:%Y-%m-%d}",
+                f"{t('pop_county', c=r['county'])} &middot; {r['org']}",
+                "<hr style='margin:4px 0'>" + t("pop_samples", n=int(r["n"]), d=f"{r['latest']:%Y-%m-%d}"),
             ]
             if wq_label == "E. coli":
-                lines.append(f"Geometric mean: <b>{r['geomean']:,.0f}</b> {unit} ({band})")
-                lines.append(f"Samples above {ECOLI_SINGLE_REF}: <b>{r['pct_over_single']}%</b>")
+                lines.append(t("pop_geo", v=f"{r['geomean']:,.0f}", u=unit, band=band))
+                lines.append(t("pop_over", ref=ECOLI_SINGLE_REF, p=r["pct_over_single"]))
             else:
-                lines.append(f"Median: <b>{r['median']:,.2f}</b> {unit} ({band})")
-                lines.append(f"Max: {r['max']:,.2f} {unit}")
+                lines.append(t("pop_median", v=f"{r['median']:,.2f}", u=unit, band=band))
+                lines.append(t("pop_max", v=f"{r['max']:,.2f}", u=unit))
+            lines.append(t("pop_trend", t=t(f"tr_{r['trend']}")))
             folium.CircleMarker(
                 location=[r["lat"], r["lon"]], radius=7, weight=1.5, color="#333333", pane="sites",
-                fill=True, fill_color=color, fill_opacity=0.9,
+                fill=True, fill_color=color, fill_opacity=0.9 if r["enough"] else 0.55,
                 tooltip=f"{r['site_name']} ({band})",
                 popup=folium.Popup("<br>".join(lines), max_width=320),
             ).add_to(layer)
         layer.add_to(m)
 
-        legend_rows = (
-            [("#d95f02", f"Geo. mean above {ECOLI_SINGLE_REF}"), (YELLOW, f"{ECOLI_GEOMEAN_REF}-{ECOLI_SINGLE_REF}"),
-             (GREEN, f"At or below {ECOLI_GEOMEAN_REF}")] if wq_label == "E. coli" else
-            [("#d95f02", "Highest third"), (YELLOW, "Middle third"), (GREEN, "Lowest third")]
-        )
+        if wq_label == "E. coli":
+            legend_rows = [(ORANGE, t("legend_ecoli_hi", x=ECOLI_SINGLE_REF)),
+                           (YELLOW, t("legend_mid", a=ECOLI_GEOMEAN_REF, b=ECOLI_SINGLE_REF)),
+                           (GREEN, t("legend_lo", x=ECOLI_GEOMEAN_REF))]
+        else:
+            legend_rows = [(ORANGE, t("legend_third_hi")), (YELLOW, t("legend_third_mid")),
+                           (GREEN, t("legend_third_lo"))]
+        legend_rows.append((GREY, t("legend_low_n", n=MIN_SAMPLES)))
         legend_html = "".join(
             f"<div><span style='display:inline-block;width:11px;height:11px;border-radius:50%;"
-            f"background:{c};border:1px solid #333;margin-right:6px'></span>{t}</div>" for c, t in legend_rows)
-        unit_note = "CFU or MPN per 100 mL, since 2021" if wq_label == "E. coli" else "site medians, since 2021"
+            f"background:{c};border:1px solid #333;margin-right:6px;vertical-align:middle'></span>"
+            f"<span style='color:#222222'>{txt}</span></div>" for c, txt in legend_rows)
+        unit_note = t("legend_unit_ecoli") if wq_label == "E. coli" else t("legend_unit_other")
         m.get_root().html.add_child(folium.Element(
             "<div style='position:absolute;bottom:28px;left:12px;z-index:9999;background:white;"
-            "padding:8px 10px;border-radius:6px;font:12px sans-serif;box-shadow:0 1px 4px rgba(0,0,0,.3)'>"
-            f"<b>{wq_label}</b> <span style='color:#666'>({unit_note})</span>{legend_html}</div>"))
+            "padding:8px 10px;border-radius:6px;font:12px sans-serif;color:#222222;line-height:1.6;"
+            "box-shadow:0 1px 4px rgba(0,0,0,.3)'>"
+            f"<b style='color:#222222'>{wq_label}</b> <span style='color:#555555'>({unit_note})</span>{legend_html}</div>"))
 
     # Auto-zoom so every selected county fits on screen
     pts = []
@@ -431,151 +488,191 @@ with left:
         clicked = out["last_active_drawing"].get("properties", {}).get("county")
 
 with right:
-    st.subheader("Key findings")
+    st.subheader(t("findings"))
     if view.empty:
-        st.info("Select at least one county.")
+        st.info(t("select_one"))
     else:
         top_sys = view["systems"].idxmax()
         st.markdown(
-            f"<div class='finding'><b>{top_sys}</b> has the most public water systems "
-            f"in this selection ({int(view.loc[top_sys, 'systems'])}).</div>",
+            f"<div class='finding'>{t('f_most_systems', c=top_sys, n=int(view.loc[top_sys, 'systems']))}</div>",
             unsafe_allow_html=True,
         )
         if found["health"] and view["health_systems"].sum() > 0:
             worst = view["pct_health"].idxmax()
-            st.markdown(
-                f"<div class='finding alert'><b>{worst}</b> has the highest share of systems carrying a "
-                f"health-based violation flag: <b>{view.loc[worst, 'pct_health']}%</b> "
-                f"({int(view.loc[worst, 'health_systems'])} of {int(view.loc[worst, 'systems'])}).</div>",
-                unsafe_allow_html=True,
-            )
-            st.markdown(
-                f"<div class='finding alert'>About <b>{int(view['pop_health'].sum()):,}</b> people are served "
-                f"by systems with a health-based violation flag.</div>",
-                unsafe_allow_html=True,
-            )
+            worst_txt = t("f_worst_pct", c=worst, p=view.loc[worst, "pct_health"],
+                          h=int(view.loc[worst, "health_systems"]), n=int(view.loc[worst, "systems"]))
+            st.markdown(f"<div class='finding alert'>{worst_txt}</div>", unsafe_allow_html=True)
+            people_flagged = f"{int(view['pop_health'].sum()):,}"
+            st.markdown(f"<div class='finding alert'>{t('f_people', n=people_flagged)}</div>", unsafe_allow_html=True)
         if found["serious"] and view["serious"].sum() > 0:
             st.markdown(
-                f"<div class='finding alert'><b>{int(view['serious'].sum())}</b> systems are listed as "
-                f"serious violators.</div>",
+                f"<div class='finding alert'>{t('f_serious', n=int(view['serious'].sum()))}</div>",
                 unsafe_allow_html=True,
             )
         if wq is not None:
-            ec = wq[(wq["label"] == "E. coli") & (wq["county"].isin(selected))]
-            if len(ec):
-                over = int((ec["geomean"] > ECOLI_GEOMEAN_REF).sum())
+            ec = wq[(wq["label"] == "E. coli") & wq["county"].isin(selected)]
+            ec_ok = ec[ec["enough"]]
+            if len(ec_ok):
+                over = int(ec_ok["over_ref"].sum())
                 st.markdown(
-                    f"<div class='finding alert'><b>{over} of {len(ec)}</b> surface-water sampling sites have an E. coli "
-                    f"geometric mean above <b>{ECOLI_GEOMEAN_REF}</b> per 100 mL since 2021, the level used "
-                    f"for safe swimming and wading.</div>",
+                    f"<div class='finding alert'>{t('f_ecoli', over=over, tot=len(ec_ok), minn=MIN_SAMPLES, ref=ECOLI_GEOMEAN_REF)}</div>",
                     unsafe_allow_html=True,
                 )
-                worst_c = ec.groupby("county")["geomean"].median().idxmax()
+                worst_c = ec_ok.groupby("county")["geomean"].median().idxmax()
+                st.markdown(f"<div class='finding'>{t('f_ecoli_worst', c=worst_c)}</div>", unsafe_allow_html=True)
+            up = int((ec["trend"] == "rising").sum())
+            down = int((ec["trend"] == "falling").sum())
+            if up or down:
+                st.markdown(f"<div class='finding'>{t('f_trend', up=up, down=down)}</div>", unsafe_allow_html=True)
+            no3 = wq[(wq["label"] == "Nitrate") & wq["county"].isin(selected) & wq["enough"]]
+            if len(no3):
                 st.markdown(
-                    f"<div class='finding'>Highest typical E. coli levels: <b>{worst_c}</b> County "
-                    f"(median of site geometric means).</div>",
+                    f"<div class='finding alert'>{t('f_nitrate', over=int(no3['over_ref'].sum()), tot=len(no3), minn=MIN_SAMPLES, ref=int(NITRATE_REF))}</div>",
                     unsafe_allow_html=True,
                 )
-        st.caption("Drinking-water flags: EPA ECHO. Surface-water data (Rio Grande, tributaries and drains): "
-                   "Water Quality Portal. Surface-water comparisons are a screening view, not an official assessment.")
+        st.caption(t("findings_caption"))
 
 # ----------------------------------------------------------------------------
 # Where to act first: county priority ranking
 # ----------------------------------------------------------------------------
 st.markdown("---")
-st.subheader("Where to act first")
-st.caption(
-    "Each county gets a 0-100 score: the average of up to three signals, each scaled from the lowest county (0) "
-    "to the highest (1). Drinking water: share of systems with a health-based violation flag, and serious "
-    "violators per 10 systems. Surface water: share of E. coli sites with a geometric mean above "
-    f"{ECOLI_GEOMEAN_REF} per 100 mL. Counties without E. coli monitoring are scored on drinking water only."
-)
+st.subheader(t("act"))
+st.caption(t("act_caption", ec=ECOLI_GEOMEAN_REF, no=f"{NITRATE_REF:g} mg/L", td=f"{TDS_REF:g} mg/L", minn=MIN_SAMPLES))
 
-pr = stats.loc[selected].copy() if selected else stats.iloc[0:0].copy()
-if not pr.empty:
-    pr["serious_per10"] = (10 * pr["serious"] / pr["systems"].where(pr["systems"] > 0)).fillna(0)
-    if wq is not None:
-        ec_all = wq[wq["label"] == "E. coli"]
-        g = ec_all.groupby("county")
-        pr["ecoli_sites"] = g.size().reindex(pr.index).fillna(0).astype(int)
-        pr["ecoli_over"] = g.apply(lambda x: int((x["geomean"] > ECOLI_GEOMEAN_REF).sum())).reindex(pr.index).fillna(0).astype(int)
-        pr["ecoli_worst"] = g["geomean"].max().reindex(pr.index)
-        pr["pct_ecoli_over"] = (100 * pr["ecoli_over"] / pr["ecoli_sites"].where(pr["ecoli_sites"] > 0))
-    else:
-        pr["ecoli_sites"], pr["ecoli_over"], pr["ecoli_worst"], pr["pct_ecoli_over"] = 0, 0, np.nan, np.nan
+if selected:
+    pr = county_priority(stats, wq, selected, weights=weights, by_people=by_people)
 
-    def scaled(col):
-        v = pr[col].astype(float)
-        lo, hi = v.min(skipna=True), v.max(skipna=True)
-        if pd.isna(lo) or hi == lo:
-            return v * 0 if not pd.isna(lo) else v
-        return (v - lo) / (hi - lo)
-
-    comps = pd.DataFrame({
-        "Health-flagged systems": scaled("pct_health") if found["health"] else np.nan,
-        "Serious violators": scaled("serious_per10") if found["serious"] else np.nan,
-        "E. coli above 126": scaled("pct_ecoli_over"),
-    }, index=pr.index)
-    pr["score"] = (100 * comps.mean(axis=1, skipna=True)).round(0).fillna(0)
-    pr["main_driver"] = comps.idxmax(axis=1, skipna=True).where(comps.max(axis=1) > 0, "No standout signal")
-    pr = pr.sort_values("score", ascending=False)
+    def driver_label(key):
+        return t(f"drv_{key}")
 
     # Top 3 cards
     cards = st.columns(3)
     for col, (county, r) in zip(cards, pr.head(3).iterrows()):
         actions = []
         if found["health"] and r["health_systems"] > 0:
-            actions.append(f"Follow up on the <b>{int(r['health_systems'])}</b> drinking-water system(s) with "
-                           f"health-based violation flags, serving about <b>{int(r['pop_health']):,}</b> people.")
+            actions.append(t("a_health", n=int(r["health_systems"]), p=f"{int(r['pop_health']):,}"))
         if found["serious"] and r["serious"] > 0:
-            actions.append(f"Prioritize compliance support for <b>{int(r['serious'])}</b> serious violator(s).")
+            actions.append(t("a_serious", n=int(r["serious"])))
         if r["ecoli_sites"] > 0 and r["ecoli_over"] > 0:
-            actions.append(f"Trace bacteria sources at <b>{int(r['ecoli_over'])} of {int(r['ecoli_sites'])}</b> "
-                           f"surface-water sites above {ECOLI_GEOMEAN_REF} (worst geometric mean "
-                           f"<b>{r['ecoli_worst']:,.0f}</b>).")
-        if r["ecoli_sites"] == 0:
-            actions.append("No E. coli monitoring found here since 2021: a monitoring gap worth closing.")
+            actions.append(t("a_ecoli", o=int(r["ecoli_over"]), s=int(r["ecoli_sites"]), ref=ECOLI_GEOMEAN_REF,
+                             w=f"{r['ecoli_worst']:,.0f}"))
+        if r["nitrate_sites"] > 0 and r["nitrate_over"] > 0:
+            actions.append(t("a_nitrate", o=int(r["nitrate_over"]), s=int(r["nitrate_sites"])))
+        if r["ecoli_all_sites"] == 0:
+            actions.append(t("a_gap"))
+        elif r["ecoli_sites"] == 0:
+            actions.append(t("a_thin", minn=MIN_SAMPLES))
         if not actions:
-            actions.append("No drinking-water or E. coli warning signals in this data.")
+            actions.append(t("a_none"))
+        few = int(r["ecoli_sites"])
+        if 0 < few < 3:
+            actions.append(f"<i>{t('a_few_sites', n=few)}</i>")
         col.markdown(
             f"<div class='finding alert'><div style='font-size:1.15rem'><b>{county}</b> &middot; "
-            f"score <b>{int(r['score'])}</b></div>"
-            f"<div style='color:#888;font-size:0.85rem;margin-bottom:6px'>Main driver: {r['main_driver']}</div>"
+            f"{t('score_word')} <b>{int(r['score'])}</b></div>"
+            f"<div style='color:#888;font-size:0.85rem;margin-bottom:6px'>{t('driver')}: {driver_label(r['main_driver_key'])}</div>"
             + "".join(f"<div style='margin-top:4px'>&bull; {a}</div>" for a in actions) + "</div>",
             unsafe_allow_html=True,
         )
 
     # Full ranking table
+    def ecoli_cell(r):
+        if r["ecoli_all_sites"] == 0:
+            return t("no_monitoring")
+        if r["ecoli_sites"] == 0:
+            return f"<{MIN_SAMPLES} samples"
+        return f"{int(r['ecoli_over'])} / {int(r['ecoli_sites'])}"
+
     table_pr = pd.DataFrame({
-        "County": pr.index,
-        "Priority score": pr["score"].astype(int).values,
-        "Main driver": pr["main_driver"].values,
-        "Systems w/ health flag": [f"{int(h)} of {int(n)}" for h, n in zip(pr["health_systems"], pr["systems"])],
-        "Serious violators": pr["serious"].astype(int).values,
-        "People served by flagged systems": pr["pop_health"].astype(int).values,
-        "E. coli sites above 126": [f"{int(o)} of {int(n)}" if n else "no monitoring"
-                                    for o, n in zip(pr["ecoli_over"], pr["ecoli_sites"])],
+        t("col_county"): pr.index,
+        t("col_score"): pr["score"].astype(int).values,
+        t("col_driver"): [driver_label(k) for k in pr["main_driver_key"]],
+        t("col_flag"): [f"{int(h)} / {int(n)}" for h, n in zip(pr["health_systems"], pr["systems"])],
+        t("col_serious"): pr["serious"].astype(int).values,
+        t("col_people"): pr["pop_health"].astype(int).values,
+        t("col_ecoli"): [ecoli_cell(r) for _, r in pr.iterrows()],
+        t("col_signals"): [f"{int(k)} / 5" for k in pr["signals_used"]],
     })
     st.dataframe(
         table_pr, hide_index=True, width="stretch",
         column_config={
-            "Priority score": st.column_config.ProgressColumn("Priority score", min_value=0, max_value=100, format="%d"),
-            "People served by flagged systems": st.column_config.NumberColumn(format="%d"),
+            t("col_score"): st.column_config.ProgressColumn(t("col_score"), min_value=0, max_value=100, format="%d"),
+            t("col_people"): st.column_config.NumberColumn(format="%d"),
         },
     )
+    export_pr = pr[["score", "signals_used", "main_driver_key", "systems", "population", "health_systems",
+                    "pop_health", "serious", "ecoli_sites", "ecoli_over", "nitrate_sites", "nitrate_over",
+                    "tds_sites", "tds_over"]].reset_index()
+    st.download_button(t("dl_ranking"), export_pr.to_csv(index=False).encode("utf-8"),
+                       file_name="rioclear_county_priority.csv", mime="text/csv")
+
+# ----------------------------------------------------------------------------
+# River site detail: history, trend, download
+# ----------------------------------------------------------------------------
+if wq is not None and wq_label:
+    st.markdown("---")
+    st.subheader(f"{t('site_header')}: {wq_label}")
+    site_opts = wq[(wq["label"] == wq_label) & wq["county"].isin(selected)].sort_values(["county", "site_name"])
+    if site_opts.empty:
+        st.info(t("site_none"))
+    else:
+        ids = site_opts["site_id"].tolist()
+        info = site_opts.set_index("site_id")
+        best = int(site_opts["n"].values.argmax())          # open on the best-sampled site, not an arbitrary one
+        pick = st.selectbox(
+            t("site_pick"), ids, index=best,
+            format_func=lambda i: f"{info.loc[i, 'site_name']} ({info.loc[i, 'county']}, {int(info.loc[i, 'n'])} {t('site_samples')})",
+        )
+        row = info.loc[pick]
+        hist = wq_res[(wq_res["site_id"] == pick) & (wq_res["label"] == wq_label)].sort_values("date")
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric(t("site_samples").capitalize(), int(row["n"]))
+        if wq_label == "E. coli":
+            c2.metric(t("site_geomean"), f"{row['geomean']:,.0f}")
+        else:
+            c2.metric(t("site_median"), f"{row['median']:,.2f}")
+        c3.metric(t("site_trend", y=f"{row['first']:%Y}"), t(f"tr_{row['trend']}"), help=t("trend_help"))
+        if not row["enough"]:
+            st.warning(t("site_low", n=MIN_SAMPLES))
+
+        plot = hist[["date", "value"]].copy()
+        if wq_label == "E. coli":
+            plot["value"] = plot["value"].clip(lower=1)   # log axis cannot show 0
+        y_scale = alt.Scale(type="log") if wq_label == "E. coli" else alt.Scale(zero=True)
+        base = alt.Chart(plot).encode(
+            x=alt.X("date:T", title=t("date")),
+            y=alt.Y("value:Q", scale=y_scale, title=f"{wq_label} ({row['unit']})"),
+            tooltip=[alt.Tooltip("date:T", title=t("date")), alt.Tooltip("value:Q", title=t("value"), format=",.2f")],
+        )
+        chart = base.mark_line(color=BLUE, opacity=0.5) + base.mark_point(color=BLUE, filled=True, size=60)
+        if wq_label == "E. coli":
+            refs = pd.DataFrame({"y": [ECOLI_GEOMEAN_REF, ECOLI_SINGLE_REF]})
+        else:
+            refs = pd.DataFrame({"y": [REF_BY_LABEL[wq_label]]})
+        rules = alt.Chart(refs).mark_rule(color=ORANGE, strokeDash=[6, 4]).encode(y="y:Q")
+        st.altair_chart((chart + rules).properties(height=300), width="stretch")
+        st.caption(t("site_ref", ref=", ".join(f"{v:g}" for v in refs["y"]), unit=row["unit"]))
+
+        d1, d2 = st.columns(2)
+        d1.download_button(t("dl_results"), hist.to_csv(index=False).encode("utf-8"),
+                           file_name=f"{pick}_{wq_label.replace(' ', '_')}.csv", mime="text/csv")
+        d2.download_button(t("dl_sites"), wq.drop(columns=["first"]).to_csv(index=False).encode("utf-8"),
+                           file_name="rioclear_site_summary.csv", mime="text/csv")
 
 # ----------------------------------------------------------------------------
 # System table
 # ----------------------------------------------------------------------------
-st.subheader("Water systems")
-options = ["All selected counties"] + selected
+st.markdown("---")
+st.subheader(t("tbl_systems"))
+all_label = t("tbl_all")
+options = [all_label] + selected
 default_idx = options.index(clicked) if clicked in options else 0
-choice = st.selectbox("Show systems in", options, index=default_idx,
-                      help="Tip: click a county on the map to jump here.")
+choice = st.selectbox(t("tbl_show"), options, index=default_idx, help=t("tbl_help"))
 
-table = df[df["border_county"].isin(selected)] if choice == options[0] else df[df["border_county"] == choice]
+table = df[df["border_county"].isin(selected)] if choice == all_label else df[df["border_county"] == choice]
 show_cols = [c for c in [found["name"], found["id"], "border_county", found["cities"], found["population"],
                          found["type"], found["source"], found["health"], found["serious"], found["qtrs_vio"]] if c]
 table = table.sort_values(["_health", "_qtrs", "_pop"], ascending=False)
 st.dataframe(table[show_cols], width="stretch", hide_index=True)
-st.caption(f"{len(table):,} systems shown, sorted by health-based flag, then violation quarters, then population.")
+st.caption(t("tbl_caption", n=f"{len(table):,}"))

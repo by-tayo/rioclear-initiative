@@ -1,0 +1,35 @@
+name: Refresh data
+
+# Re-downloads the river sampling data and the drinking-water file once a month,
+# and opens a pull request if anything changed. Run it by hand from the Actions tab too.
+on:
+  schedule:
+    - cron: "17 9 3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Download river data
+        run: python water_quality.py --refresh
+      - name: Download drinking-water data
+        run: python setup_data.py
+      - name: Open pull request if data changed
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: data-refresh
+          commit-message: "Refresh data"
+          title: "Monthly data refresh"
+          body: "Automatic refresh of data/processed/*. Check the dashboard before merging."
+          add-paths: data/processed
