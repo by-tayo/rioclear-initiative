@@ -50,14 +50,24 @@ def parse_acs(rows, year):
     return out.sort_values("county", key=lambda s: s.map(order)).reset_index(drop=True)
 
 
+def download(year, get=requests.get):
+    """One ACS year. The query is written out by hand: the Census service is picky about how
+    ':' and '*' are written, and the automatic encoding in requests can make it answer with an empty page."""
+    url = f"https://api.census.gov/data/{year}/acs/acs5?get={VARS}&for=county:*&in=state:48"
+    r = get(url, headers={"User-Agent": "Mozilla/5.0 (RioClear Initiative)", "Accept": "application/json"}, timeout=60)
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:150]!r}")
+    try:
+        return r.json()
+    except ValueError:
+        raise RuntimeError(f"the Census answered, but not with data. HTTP 200, first characters: {r.text[:150]!r}")
+
+
 def main(get=requests.get):
     last_error = None
     for year in YEARS:
-        url = f"https://api.census.gov/data/{year}/acs/acs5"
         try:
-            r = get(url, params={"get": VARS, "for": "county:*", "in": "state:48"}, timeout=60)
-            r.raise_for_status()
-            out = parse_acs(r.json(), year)
+            out = parse_acs(download(year, get), year)
             break
         except Exception as e:
             last_error = e

@@ -268,3 +268,26 @@ def test_fetch_daily_precip_gives_up_with_clear_error():
 
     with pytest.raises(RuntimeError):
         fetch_rainfall.fetch_daily_precip(1, 2, "2022-01-01", "2022-01-01", retries=2, get=dead_get, sleep=lambda x: None)
+
+
+def test_census_download_reports_what_the_census_said():
+    import fetch_census
+
+    class Resp:
+        status_code, text = 200, "<html>maintenance</html>"
+        def json(self): raise ValueError("no json")
+
+    with pytest.raises(RuntimeError, match="maintenance"):
+        fetch_census.download(2024, get=lambda url, headers, timeout: Resp())
+
+
+def test_census_download_url_is_written_by_hand():
+    import fetch_census
+    seen = []
+
+    class Resp:
+        status_code = 200
+        def json(self): return [["NAME"], ["x"]]
+
+    fetch_census.download(2024, get=lambda url, headers, timeout: (seen.append(url), Resp())[1])
+    assert "for=county:*&in=state:48" in seen[0] and "/2024/acs/acs5?" in seen[0]
