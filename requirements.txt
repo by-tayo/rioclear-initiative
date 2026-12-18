@@ -1,7 +1,11 @@
-streamlit
-pandas
-numpy
-folium
-streamlit-folium
-branca
-requests
+# Pinned to the versions the dashboard was tested with (compatible-release ranges, so security patches still install).
+streamlit>=1.50,<2
+pandas>=2.2,<4
+numpy>=1.26,<3
+folium>=0.17,<2
+streamlit-folium>=0.25,<1
+branca>=0.7,<1
+altair>=5,<7
+requests>=2.31,<3
+
+# Only needed to run the tests:  pip install -r requirements-dev.txt
