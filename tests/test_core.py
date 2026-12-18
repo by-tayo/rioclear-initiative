@@ -243,3 +243,28 @@ def test_parse_acs_filters_to_border_counties_and_clears_sentinels():
     out = fetch_census.parse_acs(rows, 2024)
     assert out["county"].tolist() == ["El Paso", "Zapata"]
     assert out.loc[0, "poverty_pct"] == 20.0 and pd.isna(out.loc[1, "median_income"])
+
+
+def test_fetch_daily_precip_retries_after_timeout():
+    import fetch_rainfall, requests
+    payload = {"daily": {"time": ["2022-01-01"], "precipitation_sum": [2.0]}}
+    calls = []
+
+    def flaky_get(url, params, timeout):
+        calls.append(1)
+        if len(calls) < 3:
+            raise requests.exceptions.ReadTimeout("slow")
+        return FakeResp(200, payload)
+
+    s = fetch_rainfall.fetch_daily_precip(1, 2, "2022-01-01", "2022-01-01", get=flaky_get, sleep=lambda x: None)
+    assert len(calls) == 3 and s.iloc[0] == 2.0
+
+
+def test_fetch_daily_precip_gives_up_with_clear_error():
+    import fetch_rainfall, requests
+
+    def dead_get(url, params, timeout):
+        raise requests.exceptions.ConnectTimeout("no")
+
+    with pytest.raises(RuntimeError):
+        fetch_rainfall.fetch_daily_precip(1, 2, "2022-01-01", "2022-01-01", retries=2, get=dead_get, sleep=lambda x: None)

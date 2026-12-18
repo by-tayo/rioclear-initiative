@@ -38,22 +38,30 @@ URL = "https://archive-api.open-meteo.com/v1/archive"
 REFRESH = "--refresh" in sys.argv
 
 
-def fetch_daily_precip(lat, lon, start, end, retries=4, get=requests.get, sleep=time.sleep):
-    """Daily rain in mm, as a Series indexed by date. Retries when the service says 'slow down' (429)."""
+def fetch_daily_precip(lat, lon, start, end, retries=5, get=requests.get, sleep=time.sleep):
+    """Daily rain in mm, as a Series indexed by date.
+
+    Retries (waiting longer each time) when the service says 'slow down' (429), has a server error,
+    or simply does not answer in time. The free service is shared, so some requests are slow.
+    """
     params = {
         "latitude": round(float(lat), 4), "longitude": round(float(lon), 4),
         "start_date": str(start), "end_date": str(end),
         "daily": "precipitation_sum", "precipitation_unit": "mm", "timezone": "auto",
     }
     for attempt in range(retries):
-        r = get(URL, params=params, timeout=60)
+        try:
+            r = get(URL, params=params, timeout=120)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+            sleep(5 * 2 ** attempt)
+            continue
         if r.status_code == 429 or r.status_code >= 500:
             sleep(5 * 2 ** attempt)
             continue
         r.raise_for_status()
         daily = r.json()["daily"]
         return pd.Series(daily["precipitation_sum"], index=pd.to_datetime(daily["time"]), dtype=float)
-    raise RuntimeError(f"Open-Meteo kept refusing the request for {lat},{lon}")
+    raise RuntimeError(f"no answer from Open-Meteo after {retries} tries for {lat},{lon}")
 
 
 def main():
@@ -66,7 +74,7 @@ def main():
     CACHE.mkdir(parents=True, exist_ok=True)
     last_ok_day = datetime.date.today() - datetime.timedelta(days=2)   # the archive trails real time by a day or two
 
-    out, ids = [], sorted(res["site_id"].unique())
+    out, skipped, ids = [], [], sorted(res["site_id"].unique())
     for i, sid in enumerate(ids, 1):
         g = res[res["site_id"] == sid]
         start = (g["date"].min() - pd.Timedelta(days=RAIN_WINDOW_DAYS)).date()
@@ -80,9 +88,10 @@ def main():
                 daily = fetch_daily_precip(row["lat"], row["lon"], start, end)
             except Exception as e:      # keep going: one failed site should not lose the rest
                 print(f"  [{i}/{len(ids)}] {sid}: skipped ({e})")
+                skipped.append(sid)
                 continue
             daily.rename("precip_mm").to_csv(cache)
-            time.sleep(0.4)
+            time.sleep(1.0)
         dates = g["date"].dt.normalize().drop_duplicates().sort_values()
         rain = antecedent_rain(daily, dates)
         out.append(pd.DataFrame({"site_id": sid, "date": dates.values, "rain_mm": rain.values}))
@@ -94,6 +103,11 @@ def main():
     final["rain_mm"] = final["rain_mm"].round(1)
     final.to_csv(PROC / "wq_rain.csv", index=False)
     print(f"\nSaved {PROC / 'wq_rain.csv'}: {len(final):,} rows, {final['rain_mm'].notna().sum():,} with rain values.")
+    if skipped:
+        print(f"\n{len(skipped)} of {len(ids)} sites could not be downloaded this time (the free service was slow).")
+        print("Just run the same command again: finished sites are remembered, so it only retries the missing ones.")
+    else:
+        print(f"All {len(ids)} sites done.")
 
 
 if __name__ == "__main__":
