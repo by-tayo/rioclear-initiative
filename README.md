@@ -27,6 +27,8 @@ Data on drinking-water compliance and river water quality is split across separa
 - 18 of the 34 river sites with at least 5 samples have typical E. coli levels above 126 per 100 mL, the EPA/Texas level for safe swimming and wading (24 of all 57 sites).
 - The Rio Grande below Laredo had a typical E. coli level of 8,172 over 9 samples, about 65 times that level.
 - Only 2 sites have enough history to show a clear E. coli trend: rising at Brownsville, falling at the Kickapoo boat ramp (Maverick County). Most sites have too few samples to tell.
+- Rain matters, but only 12 of the 57 E. coli sites have at least 3 wet-weather and 3 dry-weather samples, so only those can be labeled: **5 chronic, 2 storm-driven, 5 clean**. The Rio Grande below Laredo is chronic: about 45,000 per 100 mL after rain and still about 3,500 in dry weather. Storm-driven sites are the Rio Grande at El Jardin (Cameron) and at US 281 / International Blvd (Hidalgo).
+- Starr (33.5% poverty), Zapata (38.4%) and Presidio (32.0%) have the highest poverty rates among the 13 counties (Census ACS 2024).
 - Top priority counties: **Starr, Webb, Hidalgo** (default settings; Starr's river score rests on one site).
 - Hudspeth and Kinney counties have no E. coli monitoring in the data since 2021.
 
@@ -78,6 +80,7 @@ Run the tests with `pip install -r requirements-dev.txt` and then `pytest -q`.
 
 - River data covers 68 sites and 1,056 results since 2021, many sites with only a handful of samples; trends are only shown where there is enough history.
 - Nitrate has only 6 sites and no data after 2023; its yardstick is the drinking-water limit, applied to river water for screening.
+- 45 of 57 E. coli sites have too few wet or dry samples to say whether their problem is storm-driven or chronic; about 20% of sample dates followed 5 mm or more of rain.
 - Rain is a 3-day total from a gridded weather model at each site's coordinates, not a rain gauge reading; the 5 mm wet-weather cutoff is a screening choice (`WET_MM` in `rioclear_core.py`).
 - Not included yet: a colonias layer and the Mexican side of the river.
 
