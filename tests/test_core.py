@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from rioclear_core import (  # noqa: E402
-    NO3_TO_N, STRINGS, classify_trend, clean_results, county_priority, mann_kendall, summarize_sites, tr,
+    NO3_TO_N, STRINGS, categorize, parse_contaminants, violation_categories, classify_trend, clean_results, county_priority, mann_kendall, summarize_sites, tr,
 )
 
 
@@ -136,3 +136,33 @@ def test_every_string_formats_with_same_placeholders():
 
 def test_tr_falls_back_to_english():
     assert tr("fr", "kpi_systems") == STRINGS["en"]["kpi_systems"]
+
+
+# ---- violation detail -------------------------------------------------------
+def test_parse_contaminants():
+    assert parse_contaminants("1040=Nitrate; 5000=Lead and Copper Rule") == [(1040, "Nitrate"), (5000, "Lead and Copper Rule")]
+    assert parse_contaminants(None) == [] and parse_contaminants("") == []
+
+
+@pytest.mark.parametrize("code,name,cat", [
+    (1040, "Nitrate", "nitrate"), (5200, "LEAD AND COPPER RULE REVISIONS", "leadcopper"),
+    (8000, "Revised Total Coliform Rule", "germs"), (3100, "E. COLI", "germs"), (700, "Groundwater Rule", "germs"),
+    (2950, "TTHM", "dbp"), (999, "Chlorine", "dbp"), (1005, "Arsenic", "metals"),
+    (4010, "Combined Radium (-226 and -228)", "metals"), (2990, "Benzene", "chemicals"),
+    (7500, "Public Notice", "paperwork"), (7000, "Consumer Confidence Rule", "paperwork"),
+])
+def test_categorize(code, name, cat):
+    assert categorize(code, name) == cat
+
+
+def test_violation_categories_one_row_per_system_and_group():
+    df = pd.DataFrame({
+        "border_county": ["Webb", "Starr"], "PWSID": ["T1", "T2"], "PWS_NAME": ["A", "B"],
+        "SDWA_CONTAMINANTS_IN_VIOL_3YR": ["2950=TTHM; 2456=Total Haloacetic Acids (HAA5); 7500=Public Notice", None],
+        "SDWA_CONTAMINANTS_IN_CUR_VIOL": [None, None],
+    })
+    vc = violation_categories(df, "3yr")
+    assert sorted(vc["category"]) == ["dbp", "paperwork"] and (vc["system_id"] == "T1").all()
+    assert "HAA5" in vc.loc[vc["category"] == "dbp", "contaminants"].iat[0]
+    assert violation_categories(df, "current").empty
+    assert violation_categories(df.drop(columns=["SDWA_CONTAMINANTS_IN_VIOL_3YR"]), "3yr").empty

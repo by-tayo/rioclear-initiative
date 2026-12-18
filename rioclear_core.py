@@ -198,7 +198,67 @@ def county_priority(stats: pd.DataFrame, wq: pd.DataFrame | None, counties,
 
 
 # ----------------------------------------------------------------------------
-# 5. Text (English / Spanish)
+# 5. What the drinking-water violations are for (from the ECHO "contaminants in violation" columns)
+# ----------------------------------------------------------------------------
+VIOLATION_COLS = {"3yr": "SDWA_CONTAMINANTS_IN_VIOL_3YR", "current": "SDWA_CONTAMINANTS_IN_CUR_VIOL"}
+HEALTH_CATEGORIES = ["germs", "leadcopper", "dbp", "nitrate", "metals", "chemicals"]
+CATEGORIES = HEALTH_CATEGORIES + ["paperwork", "other"]
+_DBP_CODES = {2950, 2456, 999, 1008, 1009, 1011, 2920}        # TTHM, HAA5, chlorine, chlorine dioxide, chlorite, bromate, TOC
+_GERM_CODES = {700, 8000, 100, 200, 300, 400, 500, 600, 110, 111}   # coliform, groundwater, surface-water-treatment rules
+_PAPERWORK_CODES = {7000, 7500}                                # Consumer Confidence Rule, Public Notice
+
+
+def parse_contaminants(text) -> list[tuple[int, str]]:
+    """'1040=Nitrate; 5000=Lead and Copper Rule' -> [(1040, 'Nitrate'), (5000, 'Lead and Copper Rule')]."""
+    out = []
+    if not isinstance(text, str):
+        return out
+    for part in text.split(";"):
+        code, _, name = part.strip().partition("=")
+        if code.strip().isdigit():
+            out.append((int(code), name.strip()))
+    return out
+
+
+def categorize(code: int, name: str = "") -> str:
+    """Group an EPA violation code into a plain-language category."""
+    low = name.lower()
+    if code in _PAPERWORK_CODES:
+        return "paperwork"
+    if code in (5000, 5200) or "lead and copper" in low:
+        return "leadcopper"
+    if code in _DBP_CODES or "disinfect" in low:
+        return "dbp"
+    if code in _GERM_CODES or "coliform" in low or "e. coli" in low or "groundwater rule" in low or "water treatment rule" in low:
+        return "germs"
+    if code in (1040, 1041) or "nitrate" in low or "nitrite" in low:
+        return "nitrate"
+    if 1000 <= code < 2000 or 4000 <= code < 5000:
+        return "metals"       # arsenic, barium, fluoride, uranium, radium, gross alpha, ...
+    if 2000 <= code < 3000:
+        return "chemicals"    # solvents, pesticides, benzene, ...
+    return "other"
+
+
+def violation_categories(df: pd.DataFrame, which: str = "3yr", county_col: str = "border_county") -> pd.DataFrame:
+    """One row per (system, category) with a violation. Empty frame if the column is missing."""
+    col = VIOLATION_COLS[which]
+    cols = [county_col, "system_id", "system_name", "category", "contaminants"]
+    if col not in df.columns:
+        return pd.DataFrame(columns=cols)
+    rows = []
+    for _, r in df.iterrows():
+        by_cat: dict[str, list[str]] = {}
+        for code, name in parse_contaminants(r[col]):
+            by_cat.setdefault(categorize(code, name), []).append(name)
+        for cat, names in by_cat.items():
+            rows.append({county_col: r[county_col], "system_id": r.get("PWSID"), "system_name": r.get("PWS_NAME"),
+                         "category": cat, "contaminants": "; ".join(sorted(set(names)))})
+    return pd.DataFrame(rows, columns=cols)
+
+
+# ----------------------------------------------------------------------------
+# 6. Text (English / Spanish)
 # ----------------------------------------------------------------------------
 STRINGS = {
     "en": {
@@ -271,6 +331,27 @@ STRINGS = {
         "a_thin": "E. coli sites here have fewer than {minn} samples each: too few to judge.",
         "a_none": "No drinking-water or river warning signals in this data.",
         "a_few_sites": "Note: the river part of this score rests on only {n} site(s), so it can swing a lot.",
+        "viol_header": "What are the drinking-water violations for?",
+        "viol_caption": "Number of water systems with at least one violation in each group, from EPA's list of rules and contaminants in violation. The first six groups are health-related; \"Notice and reporting\" is paperwork (late public notices or reports), not contamination.",
+        "viol_period": "Time window",
+        "viol_3yr": "Past 3 years",
+        "viol_current": "Currently in violation",
+        "viol_systems": "Systems",
+        "viol_group": "Group",
+        "viol_none": "No violations in this selection.",
+        "viol_detail": "Systems and contaminants for one group",
+        "viol_pick": "Show systems for",
+        "cat_germs": "Germs and treatment failures",
+        "cat_leadcopper": "Lead and copper",
+        "cat_dbp": "Disinfection byproducts",
+        "cat_nitrate": "Nitrate / nitrite",
+        "cat_metals": "Arsenic, metals, radiation",
+        "cat_chemicals": "Industrial chemicals, pesticides",
+        "cat_paperwork": "Notice and reporting",
+        "cat_other": "Other",
+        "viol_name": "System",
+        "viol_what": "Contaminants / rules",
+        "viol_dl": "Download violation detail (CSV)",
         "col_county": "County",
         "col_score": "Priority score",
         "col_driver": "Main driver",
@@ -408,6 +489,27 @@ STRINGS = {
         "a_thin": "Los sitios de E. coli aquí tienen menos de {minn} muestras cada uno: muy pocas para juzgar.",
         "a_none": "No hay señales de alerta de agua potable ni del río en estos datos.",
         "a_few_sites": "Nota: la parte del río de esta puntuación se basa en solo {n} sitio(s), por lo que puede variar mucho.",
+        "viol_header": "¿Por qué son las violaciones del agua potable?",
+        "viol_caption": "Número de sistemas de agua con al menos una violación en cada grupo, según la lista de reglas y contaminantes en violación de la EPA. Los primeros seis grupos se relacionan con la salud; \"Avisos e informes\" es papeleo (avisos o informes tardíos), no contaminación.",
+        "viol_period": "Periodo",
+        "viol_3yr": "Últimos 3 años",
+        "viol_current": "En violación actualmente",
+        "viol_systems": "Sistemas",
+        "viol_group": "Grupo",
+        "viol_none": "No hay violaciones en esta selección.",
+        "viol_detail": "Sistemas y contaminantes de un grupo",
+        "viol_pick": "Mostrar sistemas de",
+        "cat_germs": "Gérmenes y fallas de tratamiento",
+        "cat_leadcopper": "Plomo y cobre",
+        "cat_dbp": "Subproductos de la desinfección",
+        "cat_nitrate": "Nitrato / nitrito",
+        "cat_metals": "Arsénico, metales, radiación",
+        "cat_chemicals": "Químicos industriales, pesticidas",
+        "cat_paperwork": "Avisos e informes",
+        "cat_other": "Otros",
+        "viol_name": "Sistema",
+        "viol_what": "Contaminantes / reglas",
+        "viol_dl": "Descargar detalle de violaciones (CSV)",
         "col_county": "Condado",
         "col_score": "Puntuación de prioridad",
         "col_driver": "Factor principal",

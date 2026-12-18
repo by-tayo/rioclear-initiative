@@ -14,6 +14,7 @@ Data on drinking-water compliance and river water quality is split across separa
 - **Sampling-site dots** for E. coli, nitrate, and total dissolved solids, colored by safety level (grey = fewer than 5 samples, too few to judge)
 - **Key findings** computed live from the data
 - **Where to act first:** a transparent 0-100 priority score for each county, with adjustable weights
+- **Violation detail:** what the drinking-water violations are for (germs, lead and copper, disinfection byproducts, nitrate, metals, chemicals, paperwork), past 3 years or current, by system
 - **River site detail:** pick a site to see its full history, a rising / falling / no-clear-trend flag, and a CSV download
 - **English / Spanish** toggle for the whole dashboard
 - **Data freshness** line and a monthly GitHub Action that refreshes the data
@@ -71,7 +72,7 @@ Run the tests with `pip install -r requirements-dev.txt` and then `pytest -q`.
 
 - River data covers 68 sites and 1,056 results since 2021, many sites with only a handful of samples; trends are only shown where there is enough history.
 - Nitrate has only 6 sites and no data after 2023; its yardstick is the drinking-water limit, applied to river water for screening.
-- Not included yet: rainfall, income / colonias overlays, the Mexican side of the river, and what each drinking-water violation was for.
+- Not included yet: rainfall, income / colonias overlays, and the Mexican side of the river.
 
 ## Built with
 

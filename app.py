@@ -29,7 +29,7 @@ from streamlit_folium import st_folium
 
 from rioclear_core import (
     ECOLI_GEOMEAN_REF, ECOLI_SINGLE_REF, MIN_SAMPLES, NITRATE_REF, TDS_REF, REF_BY_LABEL,
-    DEFAULT_WEIGHTS, clean_results, summarize_sites, county_priority, tr,
+    DEFAULT_WEIGHTS, CATEGORIES, clean_results, summarize_sites, county_priority, violation_categories, tr,
 )
 
 # ----------------------------------------------------------------------------
@@ -605,6 +605,39 @@ if selected:
                     "tds_sites", "tds_over"]].reset_index()
     st.download_button(t("dl_ranking"), export_pr.to_csv(index=False).encode("utf-8"),
                        file_name="rioclear_county_priority.csv", mime="text/csv")
+
+# ----------------------------------------------------------------------------
+# What the drinking-water violations are for
+# ----------------------------------------------------------------------------
+if selected and "SDWA_CONTAMINANTS_IN_VIOL_3YR" in df.columns:
+    st.markdown("---")
+    st.subheader(t("viol_header"))
+    st.caption(t("viol_caption"))
+    period = st.radio(t("viol_period"), ["3yr", "current"], horizontal=True,
+                      format_func=lambda k: t(f"viol_{k}"))
+    vc = violation_categories(df[df["border_county"].isin(selected)], period)
+    if vc.empty:
+        st.info(t("viol_none"))
+    else:
+        counts = (vc.groupby("category")["system_id"].nunique().reindex(CATEGORIES).dropna().astype(int)
+                  .rename_axis("category").reset_index(name="n"))
+        counts["label"] = counts["category"].map(lambda c: t(f"cat_{c}"))
+        counts["kind"] = np.where(counts["category"].isin(["paperwork", "other"]), "paper", "health")
+        bars = alt.Chart(counts).mark_bar().encode(
+            y=alt.Y("label:N", sort=alt.EncodingSortField("n", order="descending"), title=None),
+            x=alt.X("n:Q", title=t("viol_systems")),
+            color=alt.Color("kind:N", legend=None,
+                            scale=alt.Scale(domain=["health", "paper"], range=[ORANGE, GREY])),
+            tooltip=[alt.Tooltip("label:N", title=t("viol_group")), alt.Tooltip("n:Q", title=t("viol_systems"))],
+        ).properties(height=40 * len(counts) + 20)
+        st.altair_chart(bars, width="stretch")
+
+        cat_pick = st.selectbox(t("viol_pick"), counts["category"].tolist(), format_func=lambda c: t(f"cat_{c}"))
+        detail = vc[vc["category"] == cat_pick].rename(columns={
+            "border_county": t("col_county"), "system_name": t("viol_name"), "contaminants": t("viol_what")})
+        st.dataframe(detail[[t("col_county"), t("viol_name"), t("viol_what")]], hide_index=True, width="stretch")
+        st.download_button(t("viol_dl"), vc.to_csv(index=False).encode("utf-8"),
+                           file_name=f"rioclear_violations_{period}.csv", mime="text/csv")
 
 # ----------------------------------------------------------------------------
 # River site detail: history, trend, download
