@@ -84,6 +84,23 @@ Run the tests with `pip install -r requirements-dev.txt` and then `pytest -q`.
 - Rain is a 3-day total from a gridded weather model at each site's coordinates, not a rain gauge reading; the 5 mm wet-weather cutoff is a screening choice (`WET_MM` in `rioclear_core.py`).
 - Not included yet: a colonias layer and the Mexican side of the river.
 
+## Future improvements
+
+**Stronger findings**
+- **More sampling history:** 45 of 57 river sites have too few wet or dry samples to label as storm-driven or chronic. Adding data from before 2021 would fix most of that and make trend flags more useful.
+- **River flow:** USGS stream-gauge flow, together with rain, would explain E. coli better than rain alone.
+- **Uncertainty on small counties:** a county's river score can rest on one or two sites (Starr rests on one). Show a confidence range, or pull tiny samples toward the regional average.
+
+**More context**
+- **Mexican side of the river:** IBWC border water-quality data.
+- **Colonias layer:** unincorporated border communities with weak water infrastructure.
+- **Drinking-water systems on the map:** plot the 509 systems next to the river sites.
+- **Seasonal view:** month-by-month E. coli to see whether summer is worse.
+
+**Reliability**
+- Run `pytest` automatically on every pull request with a GitHub Action.
+- Keep a dated copy of each raw download so results can be reproduced.
+
 ## Built with
 
 Python, pandas, Streamlit, Folium, Leaflet
